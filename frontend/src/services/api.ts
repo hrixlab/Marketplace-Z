@@ -1,7 +1,6 @@
 
 const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ||
-  "http://localhost:8000/api/v1";
+  import.meta.env.VITE_API_BASE_URL || '/api/v1';
 
 export async function apiRequest<T>(
   endpoint: string,
@@ -10,7 +9,7 @@ export async function apiRequest<T>(
   const response = await fetch(`${API_BASE_URL}${endpoint}`, {
     ...options,
     headers: {
-      "Content-Type": "application/json",
+      'Content-Type': 'application/json',
       ...options.headers,
     },
   });

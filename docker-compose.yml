@@ -1,0 +1,25 @@
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: marketplace-backend:latest
+    container_name: marketplace-backend
+    env_file:
+      - ./backend/.env.docker
+    expose:
+      - "8000"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: marketplace-frontend:latest
+    container_name: marketplace-frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    restart: unless-stopped

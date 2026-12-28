@@ -1,4 +1,3 @@
-
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +23,16 @@ class Settings(BaseSettings):
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
+
+    # S3-compatible RustFS object storage
+    rustfs_endpoint_url: str = "http://rustfs:9000"
+    rustfs_access_key: str
+    rustfs_secret_key: str
+    rustfs_bucket: str = "marketplace-products"
+    rustfs_region: str = "us-east-1"
+
+    # Browser-facing API origin; update this when using a public tunnel/domain.
+    public_api_base_url: str = "http://localhost:8000"
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -1,8 +1,16 @@
+from io import BytesIO
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import BotoCoreError, ClientError
+
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
+from app.core.config import settings
 from app.core.dependencies import require_approved_vendor
 from app.modules.user import User
 from app.modules.category import Category
@@ -11,6 +19,104 @@ from app.modules.product_schema import ProductCreate, ProductUpdate, ProductResp
 
 
 router = APIRouter()
+
+ALLOWED_IMAGE_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+MAX_IMAGE_SIZE = 5 * 1024 * 1024  # 5 MB
+
+
+def get_storage_client():
+    return boto3.client(
+        "s3",
+        endpoint_url=settings.rustfs_endpoint_url,
+        aws_access_key_id=settings.rustfs_access_key,
+        aws_secret_access_key=settings.rustfs_secret_key,
+        region_name=settings.rustfs_region,
+        config=BotoConfig(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+        ),
+    )
+
+
+@router.post("/upload-image", tags=["Product Images"])
+async def upload_product_image(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_approved_vendor),
+):
+    content_type = (file.content_type or "").lower()
+    extension = ALLOWED_IMAGE_TYPES.get(content_type)
+
+    if not extension:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported image type. Use JPEG, PNG, WEBP, or GIF.",
+        )
+
+    contents = await file.read()
+    await file.close()
+
+    if not contents:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded file is empty.",
+        )
+
+    if len(contents) > MAX_IMAGE_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Image must be 5 MB or smaller.",
+        )
+
+    object_key = f"vendors/{current_user.id}/{uuid4().hex}{extension}"
+
+    try:
+        client = get_storage_client()
+        client.put_object(
+            Bucket=settings.rustfs_bucket,
+            Key=object_key,
+            Body=BytesIO(contents),
+            ContentType=content_type,
+        )
+    except (BotoCoreError, ClientError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Image storage is temporarily unavailable.",
+        ) from exc
+
+    image_url = (
+        f"{settings.public_api_base_url.rstrip('/')}"
+        f"{settings.api_v1_prefix}/products/images/{object_key}"
+    )
+    return {"image_url": image_url}
+
+
+@router.get("/images/{object_key:path}", include_in_schema=False)
+def get_product_image(object_key: str):
+    # Product images are intentionally readable through this endpoint.
+    # The RustFS bucket itself remains private.
+    if not object_key or object_key.startswith("/") or ".." in object_key.split("/"):
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    try:
+        result = get_storage_client().get_object(
+            Bucket=settings.rustfs_bucket,
+            Key=object_key,
+        )
+        body = result["Body"].read()
+        content_type = result.get("ContentType", "application/octet-stream")
+    except (BotoCoreError, ClientError) as exc:
+        raise HTTPException(status_code=404, detail="Image not found") from exc
+
+    return Response(
+        content=body,
+        media_type=content_type,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @router.post(

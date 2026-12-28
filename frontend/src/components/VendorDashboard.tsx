@@ -1,6 +1,7 @@
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import { apiRequest } from '../services/api'
 
 import {
   getMyProducts,
@@ -23,17 +24,21 @@ import {
 
 interface VendorDashboardProps {
   token: string
-  vendorName: string
-  vendorEmail: string
   onLogout: () => void
 }
 
 type Period = 7 | 30 | 90
 
+interface Category {
+  id: number
+  name: string
+  parent_id: number | null
+}
+
 const emptyForm: ProductCreate = {
   name: '',
   description: '',
-  category_id: 1,
+  category_id: 0,
   image_url: '',
   price: 0,
   stock_quantity: 0,
@@ -73,11 +78,11 @@ const mutedStyle: React.CSSProperties = {
 
 export default function VendorDashboard({
   token,
-  vendorName,
-  vendorEmail,
   onLogout,
 }: VendorDashboardProps) {
   const [products, setProducts] = useState<Product[]>([])
+  const [categories, setCategories] = useState<Category[]>([])
+  const [parentCategoryId, setParentCategoryId] = useState<number | ''>('')
   const [analytics, setAnalytics] = useState<VendorAnalytics | null>(null)
   const [orders, setOrders] = useState<VendorOrder[]>([])
   const [bulkRequests, setBulkRequests] = useState<BulkOrderRequest[]>([])
@@ -90,27 +95,15 @@ export default function VendorDashboard({
   const [success, setSuccess] = useState('')
 
   const [period, setPeriod] = useState<Period>(30)
-  const [activeTab, setActiveTab] = useState<'overview' | 'requests' | 'orders' | 'inventory' | 'analytics' | 'history'>('overview')
-  const [inventorySearch, setInventorySearch] = useState('')
-  const [inventoryStatus, setInventoryStatus] = useState('all')
-  const [inventoryPage, setInventoryPage] = useState(1)
-  const [orderSearch, setOrderSearch] = useState('')
-  const [orderStatus, setOrderStatus] = useState('all')
-  const [orderPage, setOrderPage] = useState(1)
-  const [historySearch, setHistorySearch] = useState('')
-  const [historyStatus, setHistoryStatus] = useState('all')
-  const [historyPage, setHistoryPage] = useState(1)
-  const [requestSearch, setRequestSearch] = useState('')
-  const [requestStatus, setRequestStatus] = useState('all')
-  const [requestPage, setRequestPage] = useState(1)
-  const [bulkHistoryPage, setBulkHistoryPage] = useState(1)
-  const [bulkHistorySearch, setBulkHistorySearch] = useState('')
-  const [bulkHistoryStatus, setBulkHistoryStatus] = useState('all')
+  const [activeTab, setActiveTab] = useState<'overview' | 'requests' | 'orders' | 'inventory' | 'analytics' | 'history' | 'profile'>('overview')
 
   const [showForm, setShowForm] = useState(false)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [form, setForm] = useState<ProductCreate>(emptyForm)
   const [saving, setSaving] = useState(false)
+  const [imageUploading, setImageUploading] = useState(false)
+  const [imagePreview, setImagePreview] = useState<string | null>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
 
   const loadProducts = useCallback(async () => {
     try {
@@ -194,6 +187,26 @@ export default function VendorDashboard({
   }, [loadProducts])
 
   useEffect(() => {
+    let cancelled = false
+
+    async function loadCategories() {
+      try {
+        const data = await apiRequest<Category[]>('/categories/')
+        if (!cancelled) setCategories(data)
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Unable to load categories.')
+        }
+      }
+    }
+
+    loadCategories()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
     loadBulkRequests()
   }, [loadBulkRequests])
 
@@ -201,9 +214,69 @@ export default function VendorDashboard({
     loadAnalytics()
   }, [loadAnalytics])
 
+  useEffect(() => {
+    return () => {
+      if (imagePreview?.startsWith('blob:')) URL.revokeObjectURL(imagePreview)
+    }
+  }, [imagePreview])
+
+  async function handleImageSelection(file: File | undefined) {
+    if (!file) return
+
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+    if (!allowedTypes.includes(file.type)) {
+      setError('Choose a JPG, PNG, WEBP, or GIF image.')
+      return
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setError('Image must be 5 MB or smaller.')
+      return
+    }
+
+    setError('')
+    setSuccess('')
+    setImagePreview(URL.createObjectURL(file))
+    setImageUploading(true)
+
+    try {
+      const body = new FormData()
+      body.append('file', file)
+      const response = await fetch('/api/v1/products/upload-image', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body,
+      })
+      const result = await response.json().catch(() => null)
+      if (!response.ok) {
+        throw new Error(result?.detail || `Image upload failed (${response.status}).`)
+      }
+      if (!result?.image_url) throw new Error('The server did not return an image URL.')
+
+      setForm(current => ({ ...current, image_url: result.image_url }))
+      setImagePreview(result.image_url)
+      setSuccess('Image uploaded successfully.')
+    } catch (err) {
+      setImagePreview(form.image_url || null)
+      setError(err instanceof Error ? err.message : 'Unable to upload image.')
+    } finally {
+      setImageUploading(false)
+      if (imageInputRef.current) imageInputRef.current.value = ''
+    }
+  }
+
   function startEditing(product: Product) {
     setEditingId(product.id)
 
+    const selectedCategory = categories.find(
+      category => category.id === product.category_id
+    )
+    setParentCategoryId(
+      selectedCategory
+        ? selectedCategory.parent_id ?? selectedCategory.id
+        : ''
+    )
+
+    setImagePreview(product.image_url || null)
     setForm({
       name: product.name,
       description: product.description,
@@ -222,7 +295,10 @@ export default function VendorDashboard({
   function closeForm() {
     setShowForm(false)
     setEditingId(null)
+    setParentCategoryId('')
     setForm(emptyForm)
+    setImagePreview(null)
+    if (imageInputRef.current) imageInputRef.current.value = ''
   }
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
@@ -315,46 +391,12 @@ export default function VendorDashboard({
   )
   const bulkRequestHistory = bulkRequests
     .filter(request => request.status === 'completed' || request.status === 'rejected')
-    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+    .sort(
+      (a, b) =>
+        new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    )
   const getBulkProductName = (productId: number) =>
     products.find(product => product.id === productId)?.name || `Product #${productId}`
-
-  const pageSize = 10
-  const filteredInventory = products.filter(product =>
-    (!inventorySearch || `${product.name} ${product.description || ''}`.toLowerCase().includes(inventorySearch.toLowerCase())) &&
-    (inventoryStatus === 'all' || product.status === inventoryStatus)
-  )
-  const inventoryPages = Math.max(1, Math.ceil(filteredInventory.length / pageSize))
-  const visibleInventory = filteredInventory.slice((inventoryPage - 1) * pageSize, inventoryPage * pageSize)
-  const sortedOrders = [...orders].sort((a,b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-  const filteredOrders = sortedOrders.filter(order =>
-    (!orderSearch || `#${order.id} ${order.items?.map(item => item.product_name).join(' ') || ''}`.toLowerCase().includes(orderSearch.toLowerCase())) &&
-    (orderStatus === 'all' || order.status.toLowerCase() === orderStatus)
-  )
-  const orderPages = Math.max(1, Math.ceil(filteredOrders.length / pageSize))
-  const visibleOrders = filteredOrders.slice((orderPage - 1) * pageSize, orderPage * pageSize)
-  const filteredHistory = sortedOrders.filter(order =>
-    (!historySearch || `#${order.id}`.includes(historySearch.trim()) || order.status.toLowerCase().includes(historySearch.toLowerCase())) &&
-    (historyStatus === 'all' || order.status.toLowerCase() === historyStatus)
-  )
-  const historyPages = Math.max(1, Math.ceil(filteredHistory.length / pageSize))
-  const visibleHistory = filteredHistory.slice((historyPage - 1) * pageSize, historyPage * pageSize)
-  const actionableRequests = [...pendingBulkRequests, ...acceptedBulkRequests].sort((a,b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-  const filteredRequests = actionableRequests.filter(request =>
-    (!requestSearch || `#${request.id} ${request.customer_id} ${getBulkProductName(request.product_id)}`.toLowerCase().includes(requestSearch.toLowerCase())) &&
-    (requestStatus === 'all' || request.status === requestStatus)
-  )
-  const requestPages = Math.max(1, Math.ceil(filteredRequests.length / pageSize))
-  const visibleRequests = filteredRequests.slice((requestPage - 1) * pageSize, requestPage * pageSize)
-  const filteredBulkHistory = bulkRequestHistory.filter(request =>
-    (!bulkHistorySearch || `#${request.id} ${request.customer_id} ${getBulkProductName(request.product_id)}`.toLowerCase().includes(bulkHistorySearch.toLowerCase())) &&
-    (bulkHistoryStatus === 'all' || request.status === bulkHistoryStatus)
-  )
-  const bulkHistoryPages = Math.max(1, Math.ceil(filteredBulkHistory.length / pageSize))
-  const visibleBulkHistory = filteredBulkHistory.slice((bulkHistoryPage - 1) * pageSize, bulkHistoryPage * pageSize)
-  const pager = (page: number, pages: number, setPage: (page: number) => void) => (
-    <div className="vendor-pagination"><span>Page {page} of {pages} · {pages === 1 ? '10 or fewer' : '10'} records per page</span><div><button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</button><button type="button" disabled={page >= pages} onClick={() => setPage(page + 1)}>Next</button></div></div>
-  )
 
   const maxSales = Math.max(
     ...(analytics?.sales_trend.map(item => item.value) || [0]),
@@ -389,10 +431,18 @@ export default function VendorDashboard({
     )
     .join(' ')
 
+  const recentOrders = [...orders]
+    .sort(
+      (a, b) =>
+        new Date(b.created_at).getTime() -
+        new Date(a.created_at).getTime()
+    )
+    .slice(0, 5)
+
   const navigation = [
     ['overview', 'Overview', '▦'], ['requests', 'Requests', '⇄'],
     ['orders', 'Orders', '▤'], ['inventory', 'Inventory', '▣'],
-    ['analytics', 'Analytics', '⌁'], ['history', 'History', '◷'],
+    ['analytics', 'Analytics', '⌁'], ['history', 'History', '◷'], ['profile', 'Profile', '◉'],
   ] as const
 
   return (
@@ -412,9 +462,6 @@ export default function VendorDashboard({
 
       {activeTab === 'overview' && (
         <>
-      {/* VENDOR ACCOUNT SUMMARY */}
-      <section className="vendor-account-summary"><div><span>VENDOR ACCOUNT</span><strong>{vendorName || 'Vendor'}</strong><small>{vendorEmail}</small></div><span className="vendor-account-role">Verified session</span></section>
-
       {/* SALES OVERVIEW */}
 
       <section style={{ marginBottom: 32 }}>
@@ -793,7 +840,6 @@ export default function VendorDashboard({
           <div style={{ display: 'grid', gap: 22, marginTop: 20 }}>
             {/* ACTIONABLE REQUESTS */}
             <section>
-              <div className="vendor-toolbar"><input aria-label="Search bulk requests" placeholder="Search request, customer or product…" value={requestSearch} onChange={e => { setRequestSearch(e.target.value); setRequestPage(1) }} /><select aria-label="Filter bulk request status" value={requestStatus} onChange={e => { setRequestStatus(e.target.value); setRequestPage(1) }}><option value="all">All active statuses</option><option value="pending">Pending</option><option value="accepted">Accepted</option></select></div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 9, marginBottom: 12 }}>
                 <h3 style={{ margin: 0 }}>Needs your attention</h3>
                 <span style={{ ...mutedStyle, background: '#fff7ed', color: '#c2410c', borderRadius: 20, padding: '3px 9px', fontWeight: 700 }}>
@@ -805,9 +851,10 @@ export default function VendorDashboard({
                 <p style={{ ...mutedStyle, margin: 0 }}>No requests currently need your attention.</p>
               ) : (
                 <div style={{ display: 'grid', gap: 12 }}>
-                  {visibleRequests.map(request => (
+                  {[...pendingBulkRequests, ...acceptedBulkRequests]
+                    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+                    .map(request => (
                       <article
-                        className="vendor-bulk-card"
                         key={request.id}
                         style={{
                           border: request.status === 'pending' ? '1px solid #fed7aa' : '1px solid #bfdbfe',
@@ -874,7 +921,6 @@ export default function VendorDashboard({
                     ))}
                 </div>
               )}
-              {pager(requestPage, requestPages, setRequestPage)}
             </section>
 
             {/* COMPLETED AND REJECTED HISTORY */}
@@ -908,16 +954,12 @@ export default function VendorDashboard({
               </button>
 
               {showBulkHistory && (
-                <div className="vendor-toolbar"><input aria-label="Search bulk request history" placeholder="Search request, customer or product…" value={bulkHistorySearch} onChange={e => { setBulkHistorySearch(e.target.value); setBulkHistoryPage(1) }} /><select aria-label="Filter bulk request history status" value={bulkHistoryStatus} onChange={e => { setBulkHistoryStatus(e.target.value); setBulkHistoryPage(1) }}><option value="all">All history statuses</option><option value="completed">Completed</option><option value="rejected">Rejected</option></select></div>
-              )}
-              {showBulkHistory && (
-                filteredBulkHistory.length === 0 ? (
+                bulkRequestHistory.length === 0 ? (
                   <p style={{ ...mutedStyle, marginTop: 14 }}>No completed or rejected requests yet.</p>
                 ) : (
                   <div style={{ display: 'grid', gap: 12, marginTop: 14 }}>
-                    {visibleBulkHistory.map(request => (
+                    {bulkRequestHistory.map(request => (
                       <article
-                        className="vendor-bulk-card vendor-bulk-history-card"
                         key={request.id}
                         style={{ border: '1px solid #e5eaf0', background: '#f8fafc', borderRadius: 10, padding: 15, display: 'grid', gap: 11 }}
                       >
@@ -948,7 +990,6 @@ export default function VendorDashboard({
                   </div>
                 )
               )}
-              {showBulkHistory && filteredBulkHistory.length > 0 && pager(bulkHistoryPage, bulkHistoryPages, setBulkHistoryPage)}
             </section>
           </div>
         )}
@@ -963,48 +1004,54 @@ export default function VendorDashboard({
 
       <section style={{ ...panelStyle, marginBottom: 35 }}>
         <h2>Recent Orders</h2>
-        <p style={mutedStyle}>Search and review customer orders.</p>
-        <div className="vendor-toolbar"><input aria-label="Search orders" placeholder="Search order number or product…" value={orderSearch} onChange={e => { setOrderSearch(e.target.value); setOrderPage(1) }} /><select aria-label="Filter order status" value={orderStatus} onChange={e => { setOrderStatus(e.target.value); setOrderPage(1) }}><option value="all">All statuses</option>{['placed','confirmed','processing','shipped','delivered','cancelled'].map(status => <option key={status} value={status}>{status[0].toUpperCase()+status.slice(1)}</option>)}</select></div>
+        <p style={mutedStyle}>Your five latest customer orders.</p>
 
-        {filteredOrders.length === 0 ? (
+        {recentOrders.length === 0 ? (
           <p style={{ ...mutedStyle, marginTop: 20 }}>
             No orders received yet.
           </p>
         ) : (
-          <div className="vendor-table-wrap">
-            <table className="vendor-table">
+          <div style={{ overflowX: 'auto', marginTop: 15 }}>
+            <table
+              style={{
+                width: '100%',
+                borderCollapse: 'collapse',
+                textAlign: 'left',
+                minWidth: 560,
+              }}
+            >
               <thead>
                 <tr style={{ borderBottom: '1px solid #e5e7eb' }}>
-                  <th>Order</th>
-                  <th>Items</th>
-                  <th>Date</th>
-                  <th>Amount</th>
-                  <th>Status</th>
+                  <th style={{ padding: 12 }}>Order</th>
+                  <th style={{ padding: 12 }}>Items</th>
+                  <th style={{ padding: 12 }}>Date</th>
+                  <th style={{ padding: 12 }}>Amount</th>
+                  <th style={{ padding: 12 }}>Status</th>
                 </tr>
               </thead>
 
               <tbody>
-                {visibleOrders.map(order => (
+                {recentOrders.map(order => (
                   <tr
                     key={order.id}
-                    
+                    style={{ borderBottom: '1px solid #edf0f4' }}
                   >
-                    <td >#{order.id}</td>
+                    <td style={{ padding: 12 }}>#{order.id}</td>
 
-                    <td >
+                    <td style={{ padding: 12 }}>
                       {order.items?.map(item => item.product_name).join(', ') ||
                         '—'}
                     </td>
 
-                    <td >
+                    <td style={{ padding: 12 }}>
                       {new Date(order.created_at).toLocaleDateString('en-IN')}
                     </td>
 
-                    <td >
+                    <td style={{ padding: 12 }}>
                       {currency(order.total_amount)}
                     </td>
 
-                    <td >
+                    <td style={{ padding: 12 }}>
                       <span
                         style={{
                           color: statusColor(order.status),
@@ -1021,7 +1068,6 @@ export default function VendorDashboard({
             </table>
           </div>
         )}
-        {pager(orderPage, orderPages, setOrderPage)}
       </section>
 
         </>
@@ -1045,7 +1091,9 @@ export default function VendorDashboard({
                 closeForm()
               } else {
                 setEditingId(null)
+                setParentCategoryId('')
                 setForm(emptyForm)
+                setImagePreview(null)
                 setShowForm(true)
               }
 
@@ -1103,24 +1151,77 @@ export default function VendorDashboard({
               placeholder="Describe your product"
             />
 
-            <label>Product Image URL</label>
+            <label>Product Image</label>
             <input
-              type="url"
-              value={form.image_url ?? ''}
-              onChange={e =>
+              ref={imageInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif"
+              onChange={e => handleImageSelection(e.target.files?.[0])}
+              disabled={imageUploading || saving}
+            />
+            <p className="form-hint">
+              Choose a JPG, PNG, WEBP, or GIF image (maximum 5 MB).
+            </p>
+            {imageUploading && <p className="form-hint">Uploading image...</p>}
+            {imagePreview && (
+              <div style={{ margin: '10px 0 16px' }}>
+                <img
+                  src={imagePreview}
+                  alt="Product image preview"
+                  style={{
+                    display: 'block',
+                    width: '100%',
+                    maxWidth: 220,
+                    maxHeight: 180,
+                    objectFit: 'contain',
+                    border: '1px solid #e1e5ec',
+                    borderRadius: 8,
+                    background: '#f8fafc',
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForm(current => ({ ...current, image_url: null }))
+                    setImagePreview(null)
+                    if (imageInputRef.current) imageInputRef.current.value = ''
+                  }}
+                  disabled={imageUploading || saving}
+                  style={{ marginTop: 8 }}
+                >
+                  Remove Image
+                </button>
+              </div>
+            )}
+
+            <label>Main Category</label>
+            <select
+              value={parentCategoryId}
+              onChange={e => {
+                const nextParentId = e.target.value ? Number(e.target.value) : ''
+                setParentCategoryId(nextParentId)
                 setForm({
                   ...form,
-                  image_url: e.target.value || null,
+                  category_id: nextParentId === ''
+                    ? 0
+                    : (categories.find(category => category.parent_id === nextParentId)?.id ?? 0),
                 })
-              }
-              placeholder="https://example.com/product-image.jpg"
-            />
+              }}
+              required
+            >
+              <option value="">Select a main category</option>
+              {categories
+                .filter(category => category.parent_id === null)
+                .map(category => (
+                  <option key={category.id} value={category.id}>
+                    {category.name}
+                  </option>
+                ))}
+            </select>
 
-            <label>Category ID</label>
-            <input
-              type="number"
-              min="1"
-              value={form.category_id}
+            <label>Subcategory</label>
+            <select
+              value={form.category_id || ''}
               onChange={e =>
                 setForm({
                   ...form,
@@ -1128,7 +1229,17 @@ export default function VendorDashboard({
                 })
               }
               required
-            />
+              disabled={parentCategoryId === ''}
+            >
+              <option value="">Select a subcategory</option>
+              {categories
+                .filter(category => category.parent_id === parentCategoryId)
+                .map(category => (
+                  <option key={category.id} value={category.id}>
+                    {category.name}
+                  </option>
+                ))}
+            </select>
 
             <label>Price (₹)</label>
             <input
@@ -1182,7 +1293,7 @@ export default function VendorDashboard({
               </p>
             )}
 
-            <button type="submit" disabled={saving}>
+            <button type="submit" disabled={saving || imageUploading}>
               {saving
                 ? 'Saving...'
                 : editingId !== null
@@ -1191,8 +1302,6 @@ export default function VendorDashboard({
             </button>
           </form>
         )}
-
-        <div className="vendor-toolbar"><input aria-label="Search inventory" placeholder="Search products…" value={inventorySearch} onChange={e => { setInventorySearch(e.target.value); setInventoryPage(1) }} /><select aria-label="Filter product status" value={inventoryStatus} onChange={e => { setInventoryStatus(e.target.value); setInventoryPage(1) }}><option value="all">All product statuses</option><option value="active">Active</option><option value="draft">Draft</option></select></div>
 
         {/* PRODUCT LIST */}
 
@@ -1205,7 +1314,7 @@ export default function VendorDashboard({
           </div>
         ) : (
           <div className="vendor-product-grid">
-            {visibleInventory.map(product => (
+            {products.map(product => (
               <article
                 className="vendor-product-card"
                 key={product.id}
@@ -1273,18 +1382,16 @@ export default function VendorDashboard({
             ))}
           </div>
         )}
-        {pager(inventoryPage, inventoryPages, setInventoryPage)}
       </section>
         </>
       )}
 
           {activeTab === 'history' && (
             <section className="vendor-panel"><p className="vendor-kicker">RECORDS</p><h2>Order history</h2>
-              <div className="vendor-toolbar"><input aria-label="Search order history" placeholder="Search order number or status…" value={historySearch} onChange={e => { setHistorySearch(e.target.value); setHistoryPage(1) }} /><select aria-label="Filter history status" value={historyStatus} onChange={e => { setHistoryStatus(e.target.value); setHistoryPage(1) }}><option value="all">All statuses</option>{['placed','confirmed','processing','shipped','delivered','cancelled'].map(status => <option key={status} value={status}>{status[0].toUpperCase()+status.slice(1)}</option>)}</select></div>
-              {filteredHistory.length === 0 ? <p className="vendor-muted">No matching order history.</p> : <div className="vendor-table-wrap"><table className="vendor-table"><thead><tr><th>Order</th><th>Date</th><th>Amount</th><th>Status</th></tr></thead><tbody>{visibleHistory.map(order=><tr key={order.id}><td>#{order.id}</td><td>{new Date(order.created_at).toLocaleDateString('en-IN')}</td><td>{currency(order.total_amount)}</td><td><span className="vendor-status" style={{color:statusColor(order.status)}}>{order.status}</span></td></tr>)}</tbody></table></div>}
-              {pager(historyPage, historyPages, setHistoryPage)}
+              {orders.length === 0 ? <p className="vendor-muted">No order history available yet.</p> : <div className="vendor-table-wrap"><table className="vendor-table"><thead><tr><th>Order</th><th>Date</th><th>Amount</th><th>Status</th></tr></thead><tbody>{[...orders].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime()).map(order=><tr key={order.id}><td>#{order.id}</td><td>{new Date(order.created_at).toLocaleDateString('en-IN')}</td><td>{currency(order.total_amount)}</td><td>{order.status}</td></tr>)}</tbody></table></div>}
             </section>
           )}
+          {activeTab === 'profile' && <section className="vendor-panel"><p className="vendor-kicker">ACCOUNT</p><h2>Vendor profile</h2><p className="vendor-muted">Profile editing is not available through the current vendor dashboard API.</p></section>}
         </div>
       </div>
     </main>
